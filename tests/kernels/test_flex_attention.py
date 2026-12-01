@@ -17,6 +17,8 @@ from vllm.config import AttentionConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.flex_attention import (
     BlockSparsityHint,
+    FlexAttentionImpl,
+    FlexAttentionMetadata,
     FlexAttentionMetadataBuilder,
     physical_to_logical_mapping,
 )
@@ -490,6 +492,135 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
             torch.testing.assert_close(
                 output, reference(num_reqs), atol=1e-4, rtol=1e-4
             )
+
+
+def _make_prefixlm_metadata(
+    seq_lens: list[int],
+    mm_prefix_range: dict[int, list[tuple[int, int]]] | None,
+    sliding_window: int | None,
+    direct_build: bool,
+) -> FlexAttentionMetadata:
+    device = torch.device("cuda")
+    block_size = 16
+    num_blocks = 32
+    num_tokens = sum(seq_lens)
+    max_seq_len = max(seq_lens)
+    query_start_loc_cpu = torch.tensor(
+        [0, *torch.cumsum(torch.tensor(seq_lens), dim=0).tolist()]
+    )
+    seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    block_table = torch.zeros(
+        len(seq_lens),
+        (max_seq_len + block_size - 1) // block_size,
+        dtype=torch.int32,
+        device=device,
+    )
+    next_page = 1
+    slot_mapping = []
+    for req_idx, seq_len in enumerate(seq_lens):
+        num_pages = (seq_len + block_size - 1) // block_size
+        pages = torch.arange(
+            next_page, next_page + num_pages, dtype=torch.int32, device=device
+        )
+        block_table[req_idx, :num_pages] = pages
+        slots = pages[:, None] * block_size + torch.arange(block_size, device=device)
+        slot_mapping.extend(slots.flatten()[:seq_len].tolist())
+        next_page += num_pages
+
+    num_q_blocks = (num_tokens + block_size - 1) // block_size
+    metadata = FlexAttentionMetadata(
+        causal=True,
+        num_actual_tokens=num_tokens,
+        max_query_len=max(seq_lens),
+        query_start_loc=query_start_loc_cpu.to(device),
+        query_start_loc_cpu=query_start_loc_cpu,
+        max_seq_len=max_seq_len,
+        seq_lens=seq_lens_tensor,
+        block_table=block_table,
+        slot_mapping=torch.tensor(slot_mapping, device=device),
+        total_cache_tokens=num_blocks * block_size,
+        block_size=block_size,
+        max_possible_sequence_length=512,
+        num_reqs=len(seq_lens),
+        physical_to_logical=physical_to_logical_mapping(
+            block_table, seq_lens_tensor, block_size, num_blocks
+        ),
+        decode_offset=torch.zeros(len(seq_lens), dtype=torch.int32, device=device),
+        num_blocks_per_seq=torch.tensor(
+            [(seq_len + block_size - 1) // block_size for seq_len in seq_lens],
+            dtype=torch.int32,
+            device=device,
+        ),
+        persistent_kv_indices=torch.full(
+            (num_q_blocks, 512), -1, dtype=torch.int32, device=device
+        ),
+        persistent_kv_num_blocks=torch.zeros(
+            num_q_blocks, dtype=torch.int32, device=device
+        ),
+        persistent_doc_ids=torch.zeros(num_tokens, dtype=torch.int32, device=device),
+        direct_build=direct_build,
+        q_block_size=block_size,
+        kv_block_size=block_size,
+        sliding_window=sliding_window,
+        mm_prefix_range=mm_prefix_range,
+    )
+    metadata.block_mask = (
+        metadata._build_block_mask_direct()
+        if direct_build
+        else metadata.build_block_mask()
+    )
+    return metadata
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    ("seq_lens", "mm_prefix_range", "sliding_window"),
+    [
+        ([264], {0: [(4, 259)]}, None),
+        ([264, 80], {0: [(4, 259)]}, None),
+        ([264], {0: [(4, 259)]}, 32),
+        ([264], None, None),
+    ],
+    ids=("prefix", "mixed_batch", "sliding_prefix", "ordinary_causal"),
+)
+@torch.inference_mode()
+def test_flex_attention_direct_prefixlm_pages(
+    seq_lens, mm_prefix_range, sliding_window
+):
+    """Direct page pruning retains every span allowed by the full mask."""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    num_tokens = sum(seq_lens)
+    num_heads, num_kv_heads, head_size = 8, 2, 128
+    query = torch.randn(
+        num_tokens, num_heads, head_size, device=device, dtype=torch.float32
+    )
+    key = torch.randn(
+        num_tokens, num_kv_heads, head_size, device=device, dtype=torch.float32
+    )
+    value = torch.randn_like(key)
+    direct = _make_prefixlm_metadata(
+        seq_lens, mm_prefix_range, sliding_window, direct_build=True
+    )
+    reference = _make_prefixlm_metadata(
+        seq_lens, mm_prefix_range, sliding_window, direct_build=False
+    )
+
+    kv_storage = torch.zeros(
+        32, 16, num_kv_heads, 2 * head_size, device=device, dtype=torch.float32
+    )
+    flat_storage = kv_storage.view(32 * 16, num_kv_heads, 2 * head_size)
+    flat_storage[direct.slot_mapping, :, :head_size] = key
+    flat_storage[direct.slot_mapping, :, head_size:] = value
+    kv_cache = kv_storage.transpose(1, 2)
+    impl = FlexAttentionImpl(
+        num_heads, head_size, head_size**-0.5, num_kv_heads, None, None, "auto"
+    )
+    out_direct, out_reference = torch.empty_like(query), torch.empty_like(query)
+    impl.forward(None, query, key, value, kv_cache, direct, out_direct)
+    impl.forward(None, query, key, value, kv_cache, reference, out_reference)
+
+    torch.testing.assert_close(out_direct, out_reference, atol=3e-4, rtol=3e-4)
 
 
 def test_physical_to_logical_mapping_handles_reused_blocks():

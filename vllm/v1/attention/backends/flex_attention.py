@@ -737,8 +737,26 @@ class FlexAttentionMetadata:
             block_starts = self.logical_block_ids * self.block_size
             block_ends = block_starts + self.block_size
 
+            max_visible_q = logical_q_idx
+            min_visible_q = logical_q_idx
+            if self.mm_prefix_range:
+                for req_idx, ranges in self.mm_prefix_range.items():
+                    if not ranges:
+                        continue
+                    req_mask = self.doc_ids == req_idx
+                    for start, end in ranges:
+                        in_span = (
+                            req_mask & (logical_q_idx >= start) & (logical_q_idx <= end)
+                        )
+                        max_visible_q = torch.where(
+                            in_span, max_visible_q.clamp(min=end), max_visible_q
+                        )
+                        min_visible_q = torch.where(
+                            in_span, min_visible_q.clamp(max=start), min_visible_q
+                        )
+
             if self.causal:
-                future_blocks = block_starts[None, :] > logical_q_idx[:, None]
+                future_blocks = block_starts[None, :] > max_visible_q[:, None]
                 used_pages.masked_fill_(future_blocks, 0)
 
             if self.sliding_window:
@@ -746,6 +764,8 @@ class FlexAttentionMetadata:
                 min_kv_idx = torch.clamp(
                     logical_q_idx - (self.sliding_window - 1), min=0
                 )
+                if self.mm_prefix_range:
+                    min_kv_idx = torch.minimum(min_kv_idx, min_visible_q)
                 min_block_idx = min_kv_idx // self.block_size
                 sliding_mask = self.logical_block_ids >= min_block_idx[:, None]
                 used_pages.masked_fill_(~sliding_mask, 0)
