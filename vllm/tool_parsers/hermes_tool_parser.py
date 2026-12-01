@@ -168,8 +168,13 @@ class Hermes2ProToolParser(ToolParser):
     @staticmethod
     def _extract_tool_name(tc_json: str) -> str | None:
         """Extract tool name, or None if the name isn't complete yet."""
-        match = re.search(r'"name"\s*:\s*"([^"]+)"', tc_json)
-        return match.group(1) if match else None
+        match = re.search(r'"name"\s*:\s*("(?:\\.|[^"\\])*")', tc_json)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            return None
 
     @staticmethod
     def _extract_tool_args(tc_json: str, is_complete: bool) -> str | None:

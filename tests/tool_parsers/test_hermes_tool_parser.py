@@ -420,3 +420,72 @@ def test_hermes_streaming_content_and_tool_call_in_single_chunk(
     assert tool_parts[0].function.name == "f"
     args_str = "".join(tc.function.arguments or "" for tc in tool_parts)
     assert json.loads(args_str) == {"x": 1}
+
+
+@pytest.mark.parametrize(
+    ("encoded_name", "expected_name"),
+    [("lookup", "lookup"), (r"look\u0075p", "lookup")],
+)
+def test_hermes_json_string_tool_name_in_both_modes(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+    encoded_name: str,
+    expected_name: str,
+) -> None:
+    text = f'<tool_call>{{"name":"{encoded_name}","arguments":{{}}}}</tool_call>'
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+
+    non_streaming = parser.extract_tool_calls(text, any_chat_request)
+    assert non_streaming.tool_calls[0].function.name == expected_name
+
+    deltas = _simulate_streaming(
+        qwen_tokenizer, parser, any_chat_request, text, stream_interval=1
+    )
+    names = [
+        tc.function.name
+        for delta in deltas
+        for tc in delta.tool_calls
+        if tc.function and tc.function.name
+    ]
+    assert names == [expected_name]
+
+
+def test_hermes_streaming_tool_name_waits_for_valid_json_string(
+    qwen_tokenizer: TokenizerLike,
+    any_chat_request: ChatCompletionRequest,
+) -> None:
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    previous_text = ""
+
+    def stream_step(delta_text: str) -> list[str | None]:
+        nonlocal previous_text
+        current_text = previous_text + delta_text
+        delta = parser.extract_tool_calls_streaming(
+            previous_text=previous_text,
+            current_text=current_text,
+            delta_text=delta_text,
+            previous_token_ids=[],
+            current_token_ids=[],
+            delta_token_ids=[],
+            request=any_chat_request,
+        )
+        previous_text = current_text
+        if delta is None:
+            return []
+        return [
+            tc.function.name
+            for tc in delta.tool_calls
+            if tc.function and tc.function.name
+        ]
+
+    assert stream_step('<tool_call>{"name":"look') == []
+    assert stream_step(r"\u00") == []
+    assert stream_step("75") == []
+    assert stream_step('p"') == ["lookup"]
+    assert stream_step(',"arguments":{}}</tool_call>') == []
+
+    parser = Hermes2ProToolParser(qwen_tokenizer)
+    previous_text = ""
+    assert (
+        stream_step(r'<tool_call>{"name":"look\x70","arguments":{}}</tool_call>') == []
+    )
