@@ -171,14 +171,20 @@ PLE tables are outside the supported configurations.
 
 ## Preloading the FlashInfer autotune cache
 
-FlashInfer has several implementations of each operation and chooses between
-them by benchmarking. vLLM runs that pass during kernel warmup and persists the
-result per rank in the on-disk FlashInfer autotune cache (under
-`VLLM_CACHE_ROOT`, or `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR`), so a later engine
-with the same configuration loads the tuned configs instead of profiling again.
-The cache key leaves out launch settings that don't change what FlashInfer
-tunes, such as `--enable-sleep-mode` and `--language-model-only`, and includes
-FlashInfer's own environment metadata (library versions and GPU name).
+FlashInfer benchmarks implementations of each operation during kernel warmup.
+The daemon and its engines reuse these results through a local cache.
+To override its location, set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to
+the same directory for both.
+
+- On eligible single-rank deployments, FlashInfer's managed v2 cache stores
+  results per operation. It uses FlashInfer's default cache directory unless
+  you override it. Warmup still runs and profiles only missing or incompatible
+  entries.
+- The v1 cache stores one table per rank under `VLLM_CACHE_ROOT` by default.
+  Its key includes FlashInfer's environment metadata (library versions and GPU
+  name) and leaves out launch settings that don't change what FlashInfer tunes,
+  such as `--enable-sleep-mode` and `--language-model-only`.
+
 Normally the first serving engine pays for the pass, and on a large MoE model it
 dominates what is left of the startup time once the weights come from the
 daemon.
@@ -204,9 +210,9 @@ A fresh daemon replica — a new node joining a fleet, a restarted preload
 set — would normally pay the autotune pass itself. With a seed source
 configured, each daemon rank fetches its rank-matched warmup caches from the
 source replica over an authenticated TCP control plane before tuning,
-validates them, and installs them into its own on-disk cache, so its warmup
-skips the profiling sweep. Any failure (unreachable, missing, incompatible)
-falls back to local tuning.
+validates them, and installs them into its own on-disk cache. If the source
+is unreachable or the cache is missing or incompatible, the daemon tunes
+locally.
 
 Source replica:
 
@@ -235,6 +241,16 @@ source, the per-node `--weight-cache-seed` addresses below also provide
 per-node warmup cache sources. The Store options in these examples enable
 compiled-cache reuse; autotune-only D2D seeding does not require them.
 
+For a single rank per replica, set `--tensor-parallel-size 1` in both commands.
+To seed just the managed v2 autotune cache, omit `MOONCAKE_CONFIG_PATH` and
+`--warmup-cache-stores mooncake`. The replicas need no shared filesystem.
+The source uses FlashInfer's `export_autotune_cache` to send the kernel choices
+it used during warmup. On the target, `install_autotune_cache` checks the
+environment and fills missing entries while preserving local choices.
+With older FlashInfer versions that lack these APIs, v2 tuning stays local.
+Both the daemon and the engine still run their warmups. For example, the
+engine may need to tune attention because the daemon has no KV cache.
+
 Compiled-cache reuse requires the same Store configuration on source and
 target. After warmup, a daemon that did not adopt a bundle publishes its own as
 `vllm-warmup-cache/compile_cache/<config-hash>/bundle.tar`. A target first
@@ -254,9 +270,9 @@ the 8 GiB limit, the daemon logs a warning and continues serving model weights.
 It advertises no compiled bundle, so targets use local compilation. Invalid
 Store configuration and Store initialization errors remain startup errors.
 
-For autotune tables, the exchange is keyed by the on-disk cache layout: a
-request names the cache by kind, configuration hash, DP rank and world rank,
-and the source resolves it to files under its cache root. Before installing,
+For v1 autotune tables, a request names the cache by kind, configuration
+hash, DP rank and world rank. The source resolves this key to files under
+its cache root. Before installing,
 the target rejects a payload whose FlashInfer environment metadata (GPU,
 CUDA/cuDNN stack) differs from its own — such a table would never load anyway,
 and a hard conflict is never overwritten, which would poison the cache file
@@ -279,15 +295,13 @@ apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
 is where the weights come from: the daemon pulls the post-processed,
 TP-sharded weights directly from its rank-matched source daemon via
-`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer autotune table
-separately from the same source through the
+`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer
+autotune cache separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
-each daemon automatically seeds its warmup caches from its weights source,
-so the new replica's first engine also skips the autotune pass. If the
-source has no cache to send (autotune disabled, or the single-GPU managed
-store), the mirror tunes in place and fills its local cache instead, like
-any other daemon.
+each daemon automatically seeds its warmup caches from its weights source.
+If the source has no cache to send, the mirror tunes in place and fills its
+local cache.
 
 The address form selects the mover: Unix socket paths copy through
 CUDA IPC on one host (`peer_ipc`):
@@ -387,7 +401,7 @@ Control-plane TCP is unencrypted JSON with a shared token; use on trusted networ
 
 ## Sharing warmup caches through Mooncake (optional)
 
-Pluggable shared stores are an alternative to D2D seeding for autotune tables
+Pluggable shared stores are an alternative to D2D seeding for v1 autotune tables
 and compiled caches, and let a new node fetch them even when no source replica
 is online.
 `--warmup-cache-stores` takes a comma-separated list of store backends; the
@@ -402,7 +416,7 @@ vllm preload --model /path/to/model --tensor-parallel-size 4 \
     --warmup-cache-stores mooncake
 ```
 
-After tuning, each daemon publishes its per-rank autotune table to every
+After tuning, a daemon using v1 publishes its per-rank autotune table to every
 configured store under keys of the form
 `vllm-warmup-cache/<kind>/<config-hash>/<filename>`, in addition to writing
 its local disk cache. All tiers share one interface: the local disk is always
@@ -608,14 +622,12 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   passes, and a table tuned on the draft model would key on the draft's
   config, which no engine looks up), so those deployments' first engine
   tunes and fills the cache instead.
-- **Cache seeding**: autotune seeding supports only the v1 per-rank FlashInfer
-  cache; single-rank daemons use FlashInfer's managed v2 store and always tune
-  in place. Compiled-cache seeding additionally requires matching Store
+- **Cache seeding**: managed v2 autotune seeding requires a live single-rank
+  source. Compiled-cache seeding additionally requires matching Store
   configuration on source and target. Seeding requires a trusted network — the
   TCP channel is authenticated by a shared token but unencrypted. Shared stores
-  can serve autotune tables and compiled caches without a live source. Cache
-  misses and errors
-  fall back to local tuning or compilation.
+  can serve v1 autotune tables and compiled caches without a live source.
+  Cache misses and errors fall back to local tuning or compilation.
 - **Weight seeding**: `peer_ipc` cannot cross hosts, because local sharing
   handles are node-local; `rdma` requires Mooncake on both sides. A mirror
   copies the weights into its own memory, so it does not depend on the

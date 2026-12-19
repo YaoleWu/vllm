@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+import pybase64 as base64
 import regex as re
 
 from vllm.distributed.parallel_state import get_world_group
@@ -14,6 +15,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_cache_hash,
     flashinfer_autotune_filename,
     flashinfer_autotune_root,
+    resolve_flashinfer_autotune_v2_root,
     use_flashinfer_autotune_v2,
 )
 from vllm.platforms import current_platform
@@ -23,6 +25,7 @@ from vllm.preload.artifact_store import (
     DiskArtifactStore,
     artifact_key,
 )
+from vllm.preload.transport import Seedable
 from vllm.preload.utils import is_draft_model_cacheable, warmup_runner
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.utils.flashinfer import has_flashinfer
@@ -37,13 +40,14 @@ _CONFIG_HASH_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class FlashInferWarmupCache(WarmupCache):
-    """FlashInfer's per-rank autotune table (a single JSON file)."""
+    """FlashInfer's per-rank table or managed autotune cache."""
 
     kind = "flashinfer_autotune"
 
     def __init__(self, store_names: Iterable[str] = ()) -> None:
         self._store_names = tuple(store_names)
         self._store_sources: list[ArtifactStore] | None = None
+        self.managed: ManagedAutotuneSeed | None = None
 
     @property
     def store_sources(self) -> list[ArtifactStore]:
@@ -71,9 +75,14 @@ class FlashInferWarmupCache(WarmupCache):
         from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
 
         with warmup_runner(daemon) as runner:
+            if use_flashinfer_autotune_v2(runner):
+                self.managed = ManagedAutotuneSeed()
             # Shared stores come before D2D: they are built for read fan-out.
-            if not self._adopt_from_stores(runner):
-                transport.adopt(self, runner)
+            if not self._adopt_from_stores(runner) and transport.source is not None:
+                if self.managed is None:
+                    transport.adopt(self, runner)
+                elif self.managed.can_install:
+                    transport.adopt(self.managed, runner)
             # The runner requires skip_attn when no KV cache exists
             flashinfer_autotune(runner, skip_attn=True)
             logger.info(
@@ -82,7 +91,8 @@ class FlashInferWarmupCache(WarmupCache):
                 daemon.role,
                 daemon.global_rank,
             )
-            self._publish_autotune_table(runner)
+            if self.managed is None:
+                self._publish_autotune_table(runner)
 
     def request_params(self, runner: "GPUModelRunner") -> dict[str, Any]:
         return {
@@ -99,6 +109,8 @@ class FlashInferWarmupCache(WarmupCache):
         return key, filename
 
     def resolve(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        if "version" in request:
+            return self.managed.resolve(request) if self.managed else None
         config_hash = request.get("config_hash")
         if not isinstance(config_hash, str) or not _CONFIG_HASH_RE.fullmatch(
             config_hash
@@ -116,7 +128,7 @@ class FlashInferWarmupCache(WarmupCache):
     def _adopt_from_stores(self, runner: "GPUModelRunner") -> bool:
         """Pull this rank's table from the shared stores; True skips D2D."""
         shared = self.store_sources[1:]
-        if not shared or use_flashinfer_autotune_v2(runner):
+        if not shared or self.managed is not None:
             return False
         key, filename = self._runner_key(runner)
         if self.store_sources[0].get(key) is not None:
@@ -187,3 +199,50 @@ class FlashInferWarmupCache(WarmupCache):
         key, _ = self._runner_key(runner)
         self.store_sources[0].put(key, json.dumps(data).encode())
         logger.info("Installed remote FlashInfer autotune table: %s", key)
+
+
+class ManagedAutotuneSeed(Seedable):
+    """An opaque v2 snapshot. FlashInfer owns compatibility and merging."""
+
+    kind = FlashInferWarmupCache.kind
+
+    @property
+    def can_install(self) -> bool:
+        import flashinfer
+
+        return callable(getattr(flashinfer, "install_autotune_cache", None))
+
+    def request_params(self, ctx: Any) -> dict[str, Any]:
+        return {"version": 2}
+
+    def resolve(self, request: dict[str, Any]) -> dict[str, str] | None:
+        import flashinfer
+
+        # The process-scoped v2 store stays attached after warmup. Only
+        # serialize its winners when a peer actually requests them.
+        export = getattr(flashinfer, "export_autotune_cache", None)
+        if request.get("version") != 2 or not callable(export):
+            return None
+        try:
+            data = export()
+            return {"managed_v2": base64.b64encode_as_string(data)} if data else None
+        except Exception as error:
+            logger.warning("Cannot export FlashInfer autotune cache: %s", error)
+            return None
+
+    def validate_payload(self, payload: Any) -> bytes:
+        if (
+            not isinstance(payload, dict)
+            or len(payload) != 1
+            or not isinstance(payload.get("managed_v2"), str)
+        ):
+            raise ValueError("expected a managed FlashInfer autotune cache")
+        return base64.b64decode(payload["managed_v2"], validate=True)
+
+    def install(self, ctx: Any, payload: bytes) -> None:
+        from flashinfer import install_autotune_cache
+
+        count = install_autotune_cache(
+            payload, cache_root=resolve_flashinfer_autotune_v2_root()
+        )
+        logger.info("Installed %d remote FlashInfer autotune entries", count)

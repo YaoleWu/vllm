@@ -39,7 +39,10 @@ from vllm import SamplingParams
 from vllm.assets.image import ImageAsset
 from vllm.platforms import current_platform
 from vllm.preload.artifact_store import MooncakeArtifactStore, artifact_key
-from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
+from vllm.preload.warmup_cache.flashinfer_autotune import (
+    FlashInferWarmupCache,
+    ManagedAutotuneSeed,
+)
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_mooncake
 from vllm.utils.network_utils import get_open_port
@@ -2160,6 +2163,54 @@ def test_warmup_cache_metadata_gate():
         kind.validate_payload({filename: [1, 2]})
     with pytest.raises(ValueError, match="exactly one"):
         kind.validate_payload({filename: {}, "extra.json": {}})
+
+
+@pytest.mark.distributed(num_gpus=1)
+def test_managed_warmup_cache_seeding(tmp_path, monkeypatch):
+    """D2D preserves opaque bytes and installs into the engine's cache root."""
+    from vllm.preload.transport import SeedConfig, SeedTransport
+
+    flashinfer = pytest.importorskip("flashinfer")
+    monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    snapshot = b"\xff\x00managed cache"
+
+    def install(data, *, cache_root):
+        (cache_root / "installed").write_bytes(data)
+        return 1
+
+    # Exercise the transport even with a FlashInfer pin predating these APIs.
+    monkeypatch.setattr(
+        flashinfer, "export_autotune_cache", lambda: snapshot, raising=False
+    )
+    monkeypatch.setattr(flashinfer, "install_autotune_cache", install, raising=False)
+    source = FlashInferWarmupCache()
+    source.managed = ManagedAutotuneSeed()
+    listener = SeedTransport(
+        [source], SeedConfig(listen=("127.0.0.1", 0), token="test-token")
+    )
+    address = listener.start_listener()
+    assert address is not None
+    try:
+        peer = SeedTransport(seed_config=SeedConfig(source=address, token="test-token"))
+        peer.adopt(ManagedAutotuneSeed(), None)
+        assert (tmp_path / "installed").read_bytes() == snapshot
+        assert peer.request(_warmup_cache_request()) == {"status": "miss"}
+        monkeypatch.delattr(flashinfer, "export_autotune_cache")
+        assert peer.fetch(ManagedAutotuneSeed(), None) is None
+    finally:
+        listener.close()
+
+
+@pytest.mark.distributed(num_gpus=1)
+def test_managed_warmup_cache_rejects_foreign_payloads():
+    """Never interpret a legacy per-rank table as a managed snapshot or vice versa."""
+    managed = ManagedAutotuneSeed()
+    with pytest.raises(ValueError):
+        managed.validate_payload({"autotune_configs_dp0_rank0.json": {}})
+    with pytest.raises(ValueError):
+        managed.validate_payload({"managed_v2": "!"})
+    with pytest.raises(ValueError):
+        FlashInferWarmupCache().validate_payload({"managed_v2": "AA=="})
 
 
 def test_remote_warmup_cache_listener(tmp_path, monkeypatch):
