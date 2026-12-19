@@ -11,6 +11,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 
 | Architecture | Models | CG for Image | CG for Video | Multi-Path Graph |
 | ------------ | ------ | ------------ | ------------ | --------------- |
+| `CLIPModel` | `CLIP` (pooling) | ✅︎ | ❌︎ | ❌︎ |
 | `DeepseekOCRForCausalLM` | `DeepSeek-OCR` | ✅︎ | ❌︎ | ✅︎ |
 | `DeepseekOCR2ForCausalLM` | `DeepSeek-OCR-2` | ✅︎ | ❌︎ | ✅︎ |
 | `DeepseekVLV2ForCausalLM` | `DeepSeek-VL2` | ✅︎ | ❌︎ | ❌︎ |
@@ -55,6 +56,12 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
     Encoder CUDA Graph has currently been tested with `--mm-encoder-attn-backend=FLASH_ATTN` and `--mm-encoder-attn-backend=FLASHINFER` on Blackwell GPUs.
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
     Encoder CUDA Graph has also been tested with AMD MI350X (gfx950) used `--mm-encoder-attn-backend=FLASH_ATTN` (the ROCm default).
+
+### CLIP image embeddings
+
+CLIP image encoder graphs are off by default. Use `--runner pooling -cc.cudagraph_mm_encoder=true` to capture the image encoder and visual projection. Text requests in a mixed batch still use the text encoder.
+
+The graph budget counts vision positions before pooling, including the class token. For example, `openai/clip-vit-base-patch32` uses 50 positions per image (7 × 7 patches plus one class token), even though default pooling returns one vector. Setting `-cc.encoder_cudagraph_max_token_budget=200` covers up to four images per encoder batch. Larger batches run eagerly.
 
 ### LLaVA-OneVision capture limits
 

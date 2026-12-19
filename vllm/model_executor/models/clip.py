@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -30,7 +30,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models.interfaces import SupportsQuant
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -53,10 +52,22 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+    SupportsQuant,
+)
 from .interfaces_base import default_pooling_type
-from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .utils import AutoWeightsLoader, StageMissingLayer, WeightsMapper, maybe_prefix
 from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
@@ -776,7 +787,9 @@ class CLIPVisionModel(nn.Module):
     info=CLIPProcessingInfo,
     dummy_inputs=CLIPDummyInputsBuilder,
 )
-class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
+class CLIPEmbeddingModel(
+    nn.Module, SupportsMultiModal, SupportsQuant, SupportsEncoderCudaGraph
+):
     is_pooling_model = True
     supports_mm_device_do_normalize = True
 
@@ -799,6 +812,9 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
         self.multimodal_config = multimodal_config
+        self._explicit_encoder_budgets = bool(
+            vllm_config.compilation_config.encoder_cudagraph_token_budgets
+        )
 
         text_config = config.text_config
         vision_config = config.vision_config
@@ -899,6 +915,115 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         pixel_values = self.input_norm(inputs["data"], self.vision_model.dtype)
 
         return self.get_image_features(pixel_values)
+
+    @cached_property
+    def _image_spec(self) -> EncoderItemSpec:
+        # Budget the full ViT sequence even when only the class token is returned.
+        positions = self.vision_model.embeddings.num_positions
+        pooling = self.pooler_config.seq_pooling_type
+        assert pooling is not None
+        return EncoderItemSpec(
+            input_size=positions,
+            output_tokens=get_num_selected_vision_tokens(
+                positions, _get_vision_feature_select_strategy(pooling)
+            ),
+            path_output_tokens={"default": positions},
+        )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        # Generate whole-image budgets only when the user did not supply a grid.
+        min_budget = (
+            None if self._explicit_encoder_budgets else self._image_spec.input_size
+        )
+        return EncoderCudaGraphConfig(
+            modalities=[]
+            if isinstance(self.vision_model, StageMissingLayer)
+            else ["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.projection_dim,
+            paths={"default": EncoderCudaGraphPathConfig(min_token_budget=min_budget)},
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        spec = self._image_spec
+        scheduler = vllm_config.scheduler_config
+        compilation = vllm_config.compilation_config
+        # CLIP accepts one image per request. The text context length does
+        # not bound the number of vision patches across the batch.
+        max_images = min(
+            scheduler.max_num_seqs,
+            scheduler.max_num_batched_tokens // spec.output_tokens,
+            # The manager caps the inferred batch size at the smallest budget.
+            compilation.encoder_cudagraph_max_vision_items_per_batch
+            or min(
+                compilation.encoder_cudagraph_token_budgets, default=spec.input_size
+            ),
+        )
+        return spec.input_size, spec.input_size * max(1, max_images)
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        return [self._image_spec] * len(mm_kwargs["pixel_values"])
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        pixels = mm_kwargs["pixel_values"]
+        if indices != list(range(len(pixels))):
+            pixels = (
+                torch.stack([pixels[i] for i in indices]) if indices else pixels[:0]
+            )
+        return {"pixel_values": pixels}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Any, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        batch = min(max(1, token_budget // self._image_spec.input_size), max_batch_size)
+        size = self.config.vision_config.image_size
+        pixels = torch.zeros(
+            batch,
+            3,
+            size,
+            size,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixels})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": image_input["data"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        return self.encoder_eager_forward(values, path)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        embeddings = self.embed_multimodal(**mm_kwargs)
+        assert isinstance(embeddings, torch.Tensor)
+        return embeddings.flatten(0, 1)
 
     def _embed_text_input_ids(
         self,

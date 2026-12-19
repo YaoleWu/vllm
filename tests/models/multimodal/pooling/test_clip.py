@@ -23,6 +23,49 @@ HF_IMAGE_PROMPTS = IMAGE_ASSETS.prompts(
 MODELS = ["openai/clip-vit-base-patch32"]
 
 
+def _encoder_stats(worker):
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    return manager.get_cumulative_stats()
+
+
+@pytest.mark.core_model
+def test_clip_encoder_cudagraph(vllm_runner, image_assets, monkeypatch):
+    """Keep image order and text features across graph replay and eager fallback."""
+    # Submit the entire batch before scheduling so three images exceed the budget.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    a, b = (asset.pil_image for asset in image_assets)
+    text = HF_TEXT_PROMPTS[0]
+    with vllm_runner(
+        MODELS[0],
+        runner="pooling",
+        max_model_len=77,
+        max_num_seqs=4,
+        mm_processor_cache_gb=0,
+        enable_prefix_caching=False,
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            # Two images, each with 49 patches and a class token.
+            "encoder_cudagraph_max_token_budget": 100,
+        },
+    ) as model:
+        (before,) = model.collective_rpc(_encoder_stats)
+        text_only = model.embed([text])[0]
+        mixed = model.embed(["", text, ""], images=[b, None, a])
+        single = model.embed([""], images=[a])[0]
+        fallback = model.embed([""] * 3, images=[a, b, b.rotate(90)])
+        (after,) = model.collective_rpc(_encoder_stats)
+        assert after["graph_hits"] - before["graph_hits"] == 3
+        assert after["graph_misses"] - before["graph_misses"] == 3
+        check_embeddings_close(
+            embeddings_0_lst=[fallback[1], text_only, fallback[0], fallback[0]],
+            embeddings_1_lst=[*mixed, single],
+            name_0="eager",
+            name_1="replay",
+        )
+
+
 def _run_test(
     hf_runner: type[HfRunner],
     vllm_runner: type[VllmRunner],

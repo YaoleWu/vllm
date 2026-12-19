@@ -113,7 +113,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 
 | Architecture | Models | Inputs | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
-| `CLIPModel` | CLIP | T / I | `openai/clip-vit-base-patch32`, `openai/clip-vit-large-patch14`, etc. | | |
+| `CLIPModel` | [CLIP](../../design/cuda_graphs_multimodal.md#clip-image-embeddings) | T / I | `openai/clip-vit-base-patch32`, `openai/clip-vit-large-patch14`, etc. | | |
 | `KananaVDecideModel` | [Kanana-2-v-decide](../structured_decisions_models.md#kanana-2-v-decide) | T + I | `kakaocorp/kanana-2-v-decide-3b-2611` | | |
 | `LlamaNemotronVLModel` | Llama Nemotron Embedding + SigLIP | T + I | `nvidia/llama-nemotron-embed-vl-1b-v2` | | |
 | `LlavaNextForConditionalGeneration`<sup>C</sup> | LLaVA-NeXT-based | T / I | `royokong/e5-v` | | ✅︎ |
